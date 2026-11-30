@@ -91,6 +91,7 @@ impl Session {
         if self.backend.is_dead() {
             self.respawn_backend().await?;
         }
+        self.backend.touch();
 
         let method = msg::method(&v).to_string();
         match method.as_str() {
@@ -1064,5 +1065,34 @@ mod tests {
             .unwrap();
         assert_eq!(reply["result"]["open"], json!([URI]));
         assert_eq!(reply["result"]["texts"][URI], "carried over");
+    }
+
+    #[tokio::test]
+    async fn a_message_after_release_respawns_and_replays() {
+        let mut h = Harness::new().await;
+        let (mut a, mut rx) = h.client();
+        a.handle(open(URI, "kept across the release"))
+            .await
+            .unwrap();
+
+        h.backend.retire();
+        a.handle(msg::request(json!(7), "test/ping", json!({})))
+            .await
+            .unwrap();
+
+        let reply = recv_matching(&mut rx, |v| v["id"] == json!(7))
+            .await
+            .unwrap();
+        assert_eq!(reply["result"]["open"], json!([URI]));
+        assert_eq!(reply["result"]["texts"][URI], "kept across the release");
+        let live: Vec<u32> = h
+            .reg
+            .list()
+            .iter()
+            .filter(|i| !i.dead)
+            .map(|i| i.pid)
+            .collect();
+        assert_eq!(live.len(), 1);
+        assert_ne!(live[0], h.backend.pid, "a fresh server answered");
     }
 }
