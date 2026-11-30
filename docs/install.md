@@ -104,6 +104,7 @@ RA_LRU_CAP = "128"
 [daemon]
 idle_timeout_secs = 1800   # release a server 30 min after its last client
 max_backends = 0           # 0 = no cap
+inactive_timeout_secs = 0  # release a server whose clients sent nothing this long; 0 = off
 ```
 
 ## Uninstall and revert

@@ -37,6 +37,11 @@ pub struct DaemonConfig {
     /// 0 disables the cap.
     #[serde(default)]
     pub max_backends: usize,
+    /// Release a backend once no client has sent it a message for this long,
+    /// even while clients stay attached. A client's next message starts a
+    /// fresh one and replays its open documents. 0 disables it.
+    #[serde(default)]
+    pub inactive_timeout_secs: u64,
 }
 
 fn default_idle_secs() -> u64 {
@@ -48,6 +53,7 @@ impl Default for DaemonConfig {
         Self {
             idle_timeout_secs: default_idle_secs(),
             max_backends: 0,
+            inactive_timeout_secs: 0,
         }
     }
 }

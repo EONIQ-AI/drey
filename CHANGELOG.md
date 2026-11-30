@@ -10,6 +10,14 @@ API, and all of them are things people have wired into an editor config.
 
 ## [Unreleased]
 
+### Added
+
+- `[daemon] inactive_timeout_secs` releases a server whose clients stay
+  attached but have sent nothing for that long. `idle_timeout_secs` only counts
+  from the last client leaving, so a long-lived editor or agent session kept its
+  server loaded for days. The client's next message starts a fresh server and
+  replays its open documents. Defaults to 0 (off).
+
 ### Fixed
 
 - A server installed next to drey could not start. The daemon removed drey's

@@ -88,10 +88,12 @@ impl Registry {
             .cloned()
     }
 
-    /// Drops dead backends and those idle past the timeout. Returns how many
+    /// Drops dead backends, those idle past the timeout, and those whose
+    /// clients have gone quiet past the inactivity timeout. Returns how many
     /// were released.
     pub fn gc(&self) -> usize {
         let timeout = Duration::from_secs(self.cfg.daemon.idle_timeout_secs);
+        let quiet = Duration::from_secs(self.cfg.daemon.inactive_timeout_secs);
         let now = Instant::now();
         let mut backends = self.backends.lock().unwrap();
         let before = backends.len();
@@ -101,17 +103,18 @@ impl Registry {
                 return false;
             }
             if b.client_count() > 0 {
-                return true;
+                let last = *b.last_activity.lock().unwrap();
+                if quiet.is_zero() || now.duration_since(last) <= quiet {
+                    return true;
+                }
+                tracing::info!(backend = %b.key.label(), "releasing backend whose clients went quiet");
+                b.retire();
+                return false;
             }
             match *b.idle_since.lock().unwrap() {
                 Some(since) if now.duration_since(since) > timeout => {
                     tracing::info!(backend = %b.key.label(), "evicting idle backend");
-                    b.send(&crate::msg::request(
-                        b.internal_id(),
-                        "shutdown",
-                        Value::Null,
-                    ));
-                    b.send(&crate::msg::notification("exit", Value::Null));
+                    b.retire();
                     false
                 }
                 _ => true,
@@ -186,6 +189,14 @@ pub(crate) mod test_support {
     /// A registry wired to the mock language server the end-to-end test uses,
     /// so backend-pool policy can be exercised without a real toolchain.
     pub(crate) fn mock_registry(idle_timeout_secs: u64, max_backends: usize) -> Arc<Registry> {
+        mock_registry_with(DaemonConfig {
+            idle_timeout_secs,
+            max_backends,
+            inactive_timeout_secs: 0,
+        })
+    }
+
+    pub(crate) fn mock_registry_with(daemon: DaemonConfig) -> Arc<Registry> {
         let mock = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mock_server.py");
         let server = ServerConfig {
             command: "python3".to_string(),
@@ -195,10 +206,7 @@ pub(crate) mod test_support {
         };
         Arc::new(Registry::new(Config {
             server: HashMap::from([("mock".to_string(), server)]),
-            daemon: DaemonConfig {
-                idle_timeout_secs,
-                max_backends,
-            },
+            daemon,
         }))
     }
 
@@ -221,6 +229,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
+    use crate::config::DaemonConfig;
 
     #[tokio::test]
     async fn a_second_client_inside_the_same_workspace_reuses_the_process() {
@@ -344,6 +353,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reg.gc(), 0);
+    }
+
+    /// A backend with one attached client whose last message was `ago` back.
+    async fn quiet_backend(
+        reg: &Registry,
+        base: &std::path::Path,
+        ago: Duration,
+    ) -> (Arc<Backend>, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+        let b = reg.attach(key(base, &["w"]), Value::Null).await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        b.state.lock().unwrap().clients.insert(1, tx);
+        *b.idle_since.lock().unwrap() = None;
+        *b.last_activity.lock().unwrap() = Instant::now() - ago;
+        (b, rx)
+    }
+
+    fn quiet_registry(inactive_timeout_secs: u64) -> Arc<Registry> {
+        mock_registry_with(DaemonConfig {
+            idle_timeout_secs: 600,
+            max_backends: 0,
+            inactive_timeout_secs,
+        })
+    }
+
+    fn log_messages(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<Value> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|b| serde_json::from_slice::<Value>(&b).unwrap())
+            .filter(|v| v["method"] == "window/logMessage")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn gc_releases_a_backend_whose_clients_went_quiet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = quiet_registry(60);
+        let (b, mut rx) = quiet_backend(&reg, tmp.path(), Duration::from_secs(120)).await;
+        assert_eq!(reg.gc(), 1);
+        assert!(reg.list().is_empty());
+        assert!(b.is_dead(), "the next client message must respawn it");
+        let told = log_messages(&mut rx);
+        assert_eq!(told.len(), 1);
+        assert_eq!(
+            told[0]["params"]["type"], 3,
+            "a release is info, not an error"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_released_backend_tells_its_client_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = quiet_registry(60);
+        let (b, mut rx) = quiet_backend(&reg, tmp.path(), Duration::from_secs(120)).await;
+        reg.gc();
+        // Let the server exit, so the reader loop's own death notice has run.
+        let proc = std::path::PathBuf::from(format!("/proc/{}", b.pid));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while proc.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(log_messages(&mut rx).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn gc_keeps_a_quiet_backend_when_inactivity_is_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = quiet_registry(0);
+        let (b, _rx) = quiet_backend(&reg, tmp.path(), Duration::from_secs(120)).await;
+        assert_eq!(reg.gc(), 0);
+        assert!(!b.is_dead());
+    }
+
+    #[tokio::test]
+    async fn gc_keeps_a_backend_whose_client_spoke_recently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = quiet_registry(60);
+        let (b, _rx) = quiet_backend(&reg, tmp.path(), Duration::from_secs(120)).await;
+        b.touch();
+        assert_eq!(reg.gc(), 0);
+        assert!(!b.is_dead());
     }
 
     #[tokio::test]

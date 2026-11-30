@@ -344,6 +344,8 @@ pub struct Backend {
     pub state: Mutex<BackendState>,
     /// When the last client detached, for idle eviction.
     pub idle_since: Mutex<Option<Instant>>,
+    /// When a client last sent a message, for inactivity release.
+    pub last_activity: Mutex<Instant>,
     to_server: mpsc::UnboundedSender<Vec<u8>>,
     next_internal: AtomicU64,
 }
@@ -477,6 +479,7 @@ impl Backend {
             started: Instant::now(),
             state: Mutex::new(BackendState::default()),
             idle_since: Mutex::new(Some(Instant::now())),
+            last_activity: Mutex::new(Instant::now()),
             to_server,
             next_internal: AtomicU64::new(0),
         });
@@ -521,6 +524,29 @@ impl Backend {
     }
 
     fn mark_dead(&self) {
+        self.end(1, "drey: language server exited");
+    }
+
+    /// Stamps a client message, for inactivity release.
+    pub fn touch(&self) {
+        *self.last_activity.lock().unwrap() = Instant::now();
+    }
+
+    /// Shuts the server down on purpose. It is marked dead first, so a
+    /// client's next message starts a fresh one instead of reaching a server
+    /// that is on its way out.
+    pub fn retire(&self) {
+        self.end(
+            3,
+            "drey: released the idle language server; the next request starts it again",
+        );
+        self.send(&msg::request(self.internal_id(), "shutdown", Value::Null));
+        self.send(&msg::notification("exit", Value::Null));
+    }
+
+    /// Marks the backend dead and tells each attached client once, at the
+    /// LSP `MessageType` level given (1 error, 3 info).
+    fn end(&self, level: u8, message: &str) {
         let mut st = self.state.lock().unwrap();
         st.dead = true;
         // Waking every client lets their sessions notice and restart cleanly
@@ -528,7 +554,7 @@ impl Backend {
         for tx in st.clients.values() {
             let _ = tx.send(msg::encode(&msg::notification(
                 "window/logMessage",
-                json!({ "type": 1, "message": "drey: language server exited" }),
+                json!({ "type": level, "message": message }),
             )));
         }
         st.clients.clear();
